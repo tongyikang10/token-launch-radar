@@ -2,16 +2,19 @@
 //
 // Everything on this page is derived from window.RADAR (data.js, written
 // by main.ts from the sealed snapshot). The page re-derives each implied
-// value from the snapshot figures with the radar-2 model below and checks
+// value from the snapshot figures with the radar-3 model below and checks
 // it against the value board.json carries, so the ranking can be audited
 // from the page source alone:
 //
 //   implied = TVL x peer_multiple x growth x maturity x chain_breadth
 //
-// peer_multiple is the median market-cap/TVL of live-token peers in the
-// same category (shrunk toward the global median, clamped); growth is the
-// clamped 7-day TVL change; maturity saturates with age with no token on
-// record; chain_breadth rewards operating on more chains.
+// peer_multiple is the median market-cap/TVL of liquid live-token peers
+// (at least $10M TVL, ratios winsorized to the model band) in the same
+// category, shrunk toward the global median; growth is the clamped 7-day
+// TVL change; maturity saturates with the protocol's tokenless runway
+// (age with no token on record); chain_breadth rewards operating on more
+// chains. A versioned name ("Aera V3") is ranked unless a live-token
+// protocol shares its base name.
 
 'use strict';
 
@@ -173,7 +176,7 @@ function headerHtml() {
   <div class="funnel">
     <div class="step"><div class="n">${f.protocols}</div><div class="t">protocols in snapshot</div><span class="arrow">&rsaquo;</span></div>
     <div class="step"><div class="n">${f.pre_token}</div><div class="t">record no token (${f.excluded['live-token'] ?? 0} live-token set aside)</div><span class="arrow">&rsaquo;</span></div>
-    <div class="step"><div class="n">${f.rankable}</div><div class="t">rankable after wrapped / staked / bridged / versioned / exchange exclusions</div><span class="arrow">&rsaquo;</span></div>
+    <div class="step"><div class="n">${f.rankable}</div><div class="t">rankable after wrapped / staked / bridged / exchange exclusions (a versioned name is out only when its base token already trades)</div><span class="arrow">&rsaquo;</span></div>
     <div class="step final"><div class="n">${f.board_rows}</div><div class="t">ranked by implied value, watchlist included</div></div>
   </div>`;
 }
@@ -255,30 +258,37 @@ function liveTableHtml() {
 function modelPanelHtml() {
   const peerRows = Object.entries(R.peers.by_category)
     .sort((a, b) => b[1].peers - a[1].peers || a[0].localeCompare(b[0]))
-    .map(
-      ([cat, e]) =>
-        `<tr><td>${esc(cat)}</td><td class="num">${e.peers}</td><td class="num">${e.median_multiple.toFixed(3)}</td><td class="num">${e.applied_multiple.toFixed(3)}</td></tr>`,
-    )
+    .map(([cat, e]) => {
+      const fb = e.peers < M.peer_min_count;
+      return `<tr${fb ? ' class="fallback"' : ''}><td>${esc(cat)}${fb ? ' <span class="muted">(global)</span>' : ''}</td><td class="num">${e.peers}</td><td class="num">${e.median_multiple.toFixed(3)}</td><td class="num">${e.applied_multiple.toFixed(3)}</td></tr>`;
+    })
     .join('');
+  const top = board[0];
+  const topRec = recompute(top);
   return `
   <div class="panels">
     <section class="panel">
       <h2>How implied value is computed</h2>
       <div class="formula">implied = TVL &times; <b>peer_multiple</b> &times; growth &times; maturity &times; chain_breadth</div>
       <div class="kv"><span class="k">peer_multiple</span><span class="v">median mcap/TVL of live peers</span></div>
-      <div class="kv"><span class="k">category trust</span><span class="v">&ge; ${M.peer_min_count} peers, shrunk &times;${M.peer_shrink_weight}</span></div>
+      <div class="kv"><span class="k">peer sample</span><span class="v">live token, TVL &ge; ${money(M.peer_tvl_floor_usd)}, ratios winsorized</span></div>
+      <div class="kv"><span class="k">category trust</span><span class="v">&ge; ${M.peer_min_count} peers, shrunk &times;${M.peer_shrink_weight} to global</span></div>
       <div class="kv"><span class="k">multiple band</span><span class="v">${M.multiple_min} &ndash; ${M.multiple_max}</span></div>
       <div class="kv"><span class="k">growth</span><span class="v">1 + clamp(7d, ${M.growth_floor}%, ${M.growth_cap}%) &times; ${M.growth_weight}</span></div>
-      <div class="kv"><span class="k">maturity</span><span class="v">${M.maturity_base} + ${M.maturity_span} &times; age/(age+${M.maturity_half_days}d)</span></div>
+      <div class="kv"><span class="k">maturity (tokenless runway)</span><span class="v">${M.maturity_base} + ${M.maturity_span} &times; age/(age+${M.maturity_half_days}d)</span></div>
       <div class="kv"><span class="k">chain breadth</span><span class="v">1 + ${M.chain_step} per extra chain, max ${M.chain_cap}</span></div>
+      <div class="eq">Worked example, rank 1 ${esc(top.name)}: ${money(top.tvl_usd)} &times; ${topRec.multiple.toFixed(3)} &times; ${topRec.growth.toFixed(3)} &times; ${topRec.maturity.toFixed(3)} &times; ${topRec.chain.toFixed(3)} = <b>${money(topRec.value)}</b></div>
       <p style="margin-top:12px">The same function scores every protocol; nothing is hardcoded by name.
       Open any row and the page recomputes its value from the snapshot figures and checks it against board.json.
-      Excluded from ranking: live-token protocols, wrapped/staked/bridged products, versioned re-listings and exchanges.</p>
+      Excluded from ranking: live-token protocols, wrapped/staked/bridged products and exchanges; a versioned
+      name is excluded only when a live-token protocol shares its base name.</p>
     </section>
     <section class="panel">
       <h2>Peer multiples from the snapshot</h2>
-      <p>Live-token protocols price their own categories. Categories with fewer than ${M.peer_min_count} peers
-      fall back to the global median of ${R.peers.global_multiple.toFixed(3)}&times; (${R.peers.global_peers} peers).</p>
+      <p>Live-token protocols with at least ${money(M.peer_tvl_floor_usd)} of TVL price their own categories;
+      each peer ratio is winsorized to the ${M.multiple_min}&ndash;${M.multiple_max} band before the median.
+      Categories with fewer than ${M.peer_min_count} such peers fall back to the global median of
+      ${R.peers.global_multiple.toFixed(3)}&times; (${R.peers.global_peers} peers) and are marked (global).</p>
       <table><thead><tr><th>Category</th><th class="num">Peers</th><th class="num">Median</th><th class="num">Applied</th></tr></thead>
       <tbody>${peerRows}</tbody></table>
     </section>
@@ -310,13 +320,25 @@ function planParams(row) {
   return { capital, hold, weeks };
 }
 
+function factorBar(label, value, scale) {
+  const w = Math.max(2, Math.min(100, Math.round((value / scale) * 100)));
+  return `<div class="factor"><span class="fl">${label}</span><span class="track"><i style="width:${w}%"></i></span><span class="fv">&times;${value.toFixed(3)}</span></div>`;
+}
+
 function drawerHtml(row) {
   const rec = recompute(row);
   const matches = rec.value === row.implied_value_usd;
+  const catEntry = row.category !== null ? R.peers.by_category[row.category] : undefined;
   const peerNote =
-    row.model.peer_source === 'category'
-      ? `median of ${row.model.peer_count} live ${esc(row.category ?? '')} peers, shrunk toward global`
-      : `global median of ${row.model.peer_count} live peers (category has fewer than ${M.peer_min_count})`;
+    row.model.peer_source === 'category' && catEntry
+      ? `${row.model.peer_count} liquid ${esc(row.category ?? '')} peers trade at a winsorized median of ${catEntry.median_multiple.toFixed(3)}&times; mcap/TVL; shrunk toward the global median, the model applies ${catEntry.applied_multiple.toFixed(3)}&times;`
+      : `priced at the global median of ${row.model.peer_count} liquid live-token peers (this category has fewer than ${M.peer_min_count} peers with at least ${money(M.peer_tvl_floor_usd)} of TVL)`;
+  const growthClamp =
+    row.change_7d !== null && row.change_7d > M.growth_cap
+      ? ` <span class="muted">(model clamps at +${M.growth_cap}%)</span>`
+      : row.change_7d !== null && row.change_7d < M.growth_floor
+        ? ` <span class="muted">(model clamps at ${M.growth_floor}%)</span>`
+        : '';
   const steps = row.farm_steps
     .map((s) => {
       const p = splitStep(s);
@@ -342,10 +364,16 @@ function drawerHtml(row) {
     <h3>Implied value</h3>
     <div class="kv"><span class="k">TVL</span><span class="v">${money(row.tvl_usd)}</span></div>
     <div class="kv"><span class="k">Peer multiple</span><span class="v">${row.model.peer_multiple.toFixed(3)}&times;</span></div>
-    <div class="kv"><span class="k">7-day growth</span><span class="v">${row.change_7d === null ? 'n/a' : `${row.change_7d.toFixed(2)}%`} &rarr; &times;${row.model.growth_multiplier.toFixed(3)}</span></div>
-    <div class="kv"><span class="k">Age with no token</span><span class="v">${ageText(row.age_days)} &rarr; &times;${row.model.maturity_multiplier.toFixed(3)}</span></div>
+    <div class="kv"><span class="k">7-day growth</span><span class="v">${row.change_7d === null ? 'n/a' : `${row.change_7d.toFixed(2)}%`}${growthClamp} &rarr; &times;${row.model.growth_multiplier.toFixed(3)}</span></div>
+    <div class="kv"><span class="k">Tokenless runway</span><span class="v">${row.age_days} days (${ageText(row.age_days)}) &rarr; &times;${row.model.maturity_multiplier.toFixed(3)}</span></div>
     <div class="kv"><span class="k">Chain breadth</span><span class="v">${row.chains.length} chain${row.chains.length === 1 ? '' : 's'} &rarr; &times;${row.model.chain_multiplier.toFixed(3)}</span></div>
     <div class="kv"><span class="k">Implied value</span><span class="v">${money(row.implied_value_usd)}</span></div>
+    <div class="factors">
+      ${factorBar('Peer multiple', rec.multiple, M.multiple_max)}
+      ${factorBar('Growth', rec.growth, 1.5)}
+      ${factorBar('Runway', rec.maturity, 1.5)}
+      ${factorBar('Chains', rec.chain, 1.5)}
+    </div>
     <div class="eq">${money(row.tvl_usd)} &times; ${rec.multiple.toFixed(3)} &times; ${rec.growth.toFixed(3)} &times; ${rec.maturity.toFixed(3)} &times; ${rec.chain.toFixed(3)} = <b>${money(rec.value)}</b></div>
     <p class="match">Peer multiple: ${peerNote}. Page recomputes this row as ${money(rec.value)} &mdash;
     ${matches ? '<span class="ok">matches board.json</span>' : '<span class="neg">differs from board.json</span>'}.

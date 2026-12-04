@@ -215,6 +215,17 @@ footer p { margin: 0 0 6px; }
 .match { font-size: 12.5px; color: var(--muted); }
 .match .ok { color: var(--green); font-family: var(--mono); }
 
+/* factor bars in the drawer: one track per model multiplier */
+.factors { margin: 12px 0 2px; }
+.factor { display: flex; align-items: center; gap: 10px; padding: 4px 0; font-size: 12.5px; }
+.factor .fl { width: 108px; color: var(--muted); font-family: var(--mono); font-size: 11px; letter-spacing: .05em; text-transform: uppercase; }
+.factor .track { flex: 1; height: 7px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.factor .track i { display: block; height: 100%; background: linear-gradient(90deg, #0f766e, var(--teal)); border-radius: 4px; }
+.factor .fv { width: 62px; text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+/* peer-table rows priced at the global median */
+.panel tbody tr.fallback td { color: var(--faint); }
+
 ol.farm { margin: 0; padding-left: 20px; }
 ol.farm li { margin-bottom: 13px; font-size: 14px; }
 ol.farm .costtime {

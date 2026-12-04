@@ -1,16 +1,22 @@
-// Token launch radar — value model "radar-2".
+// Token launch radar — value model "radar-3".
 //
 // The implied value of a pre-token protocol is priced the way the market
 // already prices its live-token peers in the same snapshot:
 //
 //   implied = TVL x peer_multiple x growth x maturity x chain_breadth
 //
-// peer_multiple is the median market-cap / TVL of live-token protocols in
-// the same category (shrunk toward the global median when a category has
-// few peers, clamped to a sane band). growth comes from the 7-day TVL
-// change, maturity from how long the protocol has run with no token on
-// record, chain_breadth from how many chains it operates on. Every input
-// is a snapshot figure; no protocol is named or special-cased anywhere.
+// peer_multiple is the median market-cap / TVL of live-token peers in the
+// same category. The peer sample is cleaned first: only peers with at
+// least $10M of TVL count (below that, mcap/TVL is mostly noise — the
+// snapshot's smallest peer trades at 400x), and every peer ratio is
+// winsorized to the model's band before any median is taken, so one
+// outlier can neither set a category's price nor print an absurd median.
+// A category median is trusted only with at least 3 peers and is shrunk
+// toward the global median; thinner categories price at the global
+// median. growth comes from the 7-day TVL change, maturity from how long
+// the protocol has run with no token on record (its tokenless runway),
+// chain_breadth from how many chains it operates on. Every input is a
+// snapshot figure; no protocol is named or special-cased anywhere.
 
 export interface Protocol {
   slug: string;
@@ -33,10 +39,14 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 export const MODEL = {
   // Peer multiple: median mcap/TVL of live-token peers, category first.
+  // The peer sample is cleaned before any median: peers need at least
+  // peer_tvl_floor_usd of TVL, and each ratio is winsorized to the
+  // [multiple_min, multiple_max] band.
+  peer_tvl_floor_usd: 10_000_000,
   peer_min_count: 3, // peers needed before a category median is trusted
   peer_shrink_weight: 3, // pseudo-observations pulling toward the global median
   multiple_min: 0.02,
@@ -60,7 +70,11 @@ export const LIVE_ROWS = 24;
 // The watchlist rule from the snapshot, applied at every TVL level: a
 // protocol is rankable when the snapshot records no token for it and it is
 // not a wrapped, staked or bridged product, an exchange, or a versioned
-// re-listing of a protocol whose token already trades.
+// re-listing of a protocol whose token already trades. The versioned-name
+// test follows the rule's reason, not just its shape: a versioned name is
+// excluded only when a live-token protocol in the snapshot shares its base
+// name. A "V2" whose base protocol records no token anywhere in the
+// snapshot is a genuine pre-token protocol, and the radar ranks it.
 const EXCLUDED_CATEGORIES = new Set([
   'Bridge',
   'Canonical Bridge',
@@ -79,10 +93,25 @@ export function hasTokenOnRecord(p: Protocol): boolean {
   return p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null;
 }
 
-export function exclusionOf(p: Protocol): Exclusion | null {
+// A protocol's name with any trailing version marker removed, lowercased:
+// "Aera V3" -> "aera", "Aave V2" -> "aave".
+export function baseName(name: string): string {
+  return name.replace(VERSIONED_NAME, '').toLowerCase();
+}
+
+// Base names of every protocol whose token already trades, per the snapshot.
+export function liveBaseNames(protocols: Protocol[]): Set<string> {
+  const bases = new Set<string>();
+  for (const p of protocols) {
+    if (hasTokenOnRecord(p)) bases.add(baseName(p.name));
+  }
+  return bases;
+}
+
+export function exclusionOf(p: Protocol, liveBases: Set<string>): Exclusion | null {
   if (hasTokenOnRecord(p)) return 'live-token';
   if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return 'category';
-  if (VERSIONED_NAME.test(p.name)) return 'versioned';
+  if (VERSIONED_NAME.test(p.name) && liveBases.has(baseName(p.name))) return 'versioned';
   if (WRAPPED_WORD.test(p.name)) return 'wrapped-word';
   if (EXCHANGE_PREFIXES.some((prefix) => p.name.startsWith(prefix))) return 'exchange-name';
   return null;
@@ -105,17 +134,31 @@ export interface PeerTable {
   by_category: Record<string, { peers: number; median_multiple: number; applied_multiple: number }>;
 }
 
+// One peer's mcap/TVL ratio, winsorized to the model's band. The raw
+// ratios in this snapshot run from 0.002x to 400x; winsorizing keeps a
+// single outlier from setting a category's median or printing as one.
+function peerRatio(p: Protocol): number {
+  return clamp(p.mcap_usd! / p.tvl_usd, MODEL.multiple_min, MODEL.multiple_max);
+}
+
 export function buildPeerTable(protocols: Protocol[]): PeerTable {
+  // Liquid peers only: a live token, a real market cap, and enough TVL
+  // that the ratio means something. CEX rows never price a category.
   const peers = protocols.filter(
-    (p) => hasTokenOnRecord(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX',
+    (p) =>
+      hasTokenOnRecord(p) &&
+      p.mcap_usd !== null &&
+      p.mcap_usd > 0 &&
+      p.tvl_usd >= MODEL.peer_tvl_floor_usd &&
+      p.category !== 'CEX',
   );
-  const all = peers.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
+  const all = peers.map(peerRatio).sort((a, b) => a - b);
   const globalMultiple = all.length ? median(all) : 0.25;
   const groups = new Map<string, number[]>();
   for (const p of peers) {
     const key = p.category ?? '(uncategorised)';
     const list = groups.get(key) ?? [];
-    list.push(p.mcap_usd! / p.tvl_usd);
+    list.push(peerRatio(p));
     groups.set(key, list);
   }
   const byCategory: PeerTable['by_category'] = {};
@@ -191,7 +234,10 @@ export function impliedValue(p: Protocol, asOf: string, table: PeerTable): { val
 // ---------------------------------------------------------------------------
 // Farm plans: seven concrete steps per protocol, each carrying its cost and
 // time. Capital scales with TVL, gas with the cheapest chain the protocol
-// runs on, cadence and hold length with age. Category decides the actions.
+// runs on, cadence and hold length with age. Category decides the actions;
+// the protocol's own figures decide the staging (a falling TVL deploys in
+// two tranches), the second chain named, and whether the plan leans on
+// early consistency or staying power.
 // ---------------------------------------------------------------------------
 
 function capitalFor(tvl: number): number {
@@ -285,13 +331,36 @@ export function farmSteps(p: Protocol, asOf: string): string[] {
   const holdDays = age >= 730 ? 60 : age >= 365 ? 45 : 30;
   const weeks = age >= 365 ? 6 : 8;
   const actions = CATEGORY_ACTIONS[p.category ?? ''] ?? DEFAULT_ACTIONS;
+  // The plan reads the protocol's own figures: a falling TVL stages the
+  // entry, a second chain gets its own smaller position, a young protocol
+  // is farmed for early consistency, a giant one for staying power.
+  const falling = p.change_7d !== null && p.change_7d < -20;
+  const stageNote = falling
+    ? ` TVL fell ${Math.abs(Math.round(p.change_7d!))}% in the last week, so deploy half the capital now and add the rest only if TVL is flat or rising two weeks running.`
+    : '';
+  const secondChain = p.chains.find((c) => c !== gas.chain);
+  const secondStep = secondChain
+    ? `${actions.second}, and do it on ${secondChain} at about a quarter of the main position, so the wallet is active on two of the ${p.chains.length} chains ${p.name} runs on`
+    : `${actions.second}, sized at about a quarter of the main position`;
+  const cadenceNote =
+    age < 180
+      ? ` ${p.name} has run with no token for under six months; young protocols usually weight early, consistent users most, so never miss a week.`
+      : age >= 730
+        ? ` ${p.name} has run over two years with no token; long-running protocols tend to reward wallets that stayed active across many snapshots, so consistency beats size.`
+        : '';
+  const sizeNote =
+    p.tvl_usd >= 1_000_000_000
+      ? ` At ${p.name}'s size the points field is crowded, so a steady small position held the whole way beats a large late one.`
+      : p.tvl_usd < 25_000_000
+        ? ` ${p.name} is still small enough that terms can change fast; re-read its points rules monthly before adding more.`
+        : '';
   const raw = [
     `Create a fresh wallet used only for ${p.name}, fund it with $${capital} plus a $${gas.buffer} gas buffer on ${gas.chain}, and store the seed phrase offline. Cost: $${capital + gas.buffer} total funding. Time: 10 minutes once.`,
-    `${actions.core}. Do it on ${gas.chain} with the $${capital} position. Cost: $${capital} of capital and ${gas.perTx}. Time: 15 minutes to set up.`,
-    `${actions.second}, sized at about a quarter of the main position. Cost: ${gas.perTx} plus the smaller amount stays deposited. Time: 10 minutes.`,
-    `For the next ${weeks} weeks, ${actions.weekly.charAt(0).toLowerCase()}${actions.weekly.slice(1)}. Cost: ${gas.perTx} a week. Time: 10 minutes a week.`,
+    `${actions.core}. Do it on ${gas.chain} with the $${capital} position.${stageNote} Cost: $${capital} of capital and ${gas.perTx}. Time: 15 minutes to set up.`,
+    `${secondStep}. Cost: ${gas.perTx} plus the smaller amount stays deposited. Time: 10 minutes.`,
+    `For the next ${weeks} weeks, ${actions.weekly.charAt(0).toLowerCase()}${actions.weekly.slice(1)}.${cadenceNote} Cost: ${gas.perTx} a week. Time: 10 minutes a week.`,
     `Open the protocol's own points or rewards page from its official site, link this wallet, and complete any quests it lists; never pay a fee to claim. Cost: no fee to check. Time: 10 minutes once, 2 minutes a week after.`,
-    `Hold the position at least ${holdDays} days so the activity spans more than one snapshot. ${actions.risk}. Cost: the $${capital} stays in the position. Time: ${holdDays} days of holding.`,
+    `Hold the position at least ${holdDays} days so the activity spans more than one snapshot. ${actions.risk}.${sizeNote} Cost: the $${capital} stays in the position. Time: ${holdDays} days of holding.`,
     `Keep a farm log for ${p.name}: transaction hashes, dates, amounts and a monthly screenshot of the points balance, so eligibility can be proven later. Cost: nothing. Time: 2 minutes per action.`,
   ];
   return raw.map((s) => (s.length > 600 ? `${s.slice(0, 597)}...` : s));
@@ -337,11 +406,12 @@ export interface Radar {
 export function buildRadar(snapshot: Snapshot): Radar {
   const table = buildPeerTable(snapshot.protocols);
   const watchlist = new Set(snapshot.watchlist);
+  const liveBases = liveBaseNames(snapshot.protocols);
   const excluded: Record<string, number> = {};
   let preToken = 0;
   const scored: Omit<BoardRow, 'rank'>[] = [];
   for (const p of snapshot.protocols) {
-    const reason = exclusionOf(p);
+    const reason = exclusionOf(p, liveBases);
     if (reason === 'live-token') {
       excluded[reason] = (excluded[reason] ?? 0) + 1;
       continue;
