@@ -1,4 +1,4 @@
-// Token launch radar — value model "radar-3".
+// Token launch radar — value model "radar-4".
 //
 // The implied value of a pre-token protocol is priced the way the market
 // already prices its live-token peers in the same snapshot:
@@ -12,11 +12,21 @@
 // winsorized to the model's band before any median is taken, so one
 // outlier can neither set a category's price nor print an absurd median.
 // A category median is trusted only with at least 3 peers and is shrunk
-// toward the global median; thinner categories price at the global
-// median. growth comes from the 7-day TVL change, maturity from how long
-// the protocol has run with no token on record (its tokenless runway),
-// chain_breadth from how many chains it operates on. Every input is a
-// snapshot figure; no protocol is named or special-cased anywhere.
+// toward the global median. Categories too thin to price themselves fall
+// back to their economic family — vaults and curators, credit, trading,
+// staking and restaking, stablecoin and BTC products — whose liquid peers
+// are pooled and shrunk the same way, instead of jumping straight to the
+// global median: in this snapshot that moves 106 of 209 rows off the
+// global multiple, and it prices curator vaults (whose pooled peers trade
+// near 0.11x) below trading venues (near 0.34x), as the market does.
+// Only a protocol with neither a trusted category nor a trusted family
+// prices at the global median. Each row also carries an implied-value
+// band from the interquartile range of the peer set that priced it, so
+// the board states its own uncertainty. growth comes from the 7-day TVL
+// change, maturity from how long the protocol has run with no token on
+// record (its tokenless runway), chain_breadth from how many chains it
+// operates on. Every input is a snapshot figure; no protocol is named or
+// special-cased anywhere.
 
 export interface Protocol {
   slug: string;
@@ -39,15 +49,17 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 export const MODEL = {
-  // Peer multiple: median mcap/TVL of live-token peers, category first.
-  // The peer sample is cleaned before any median: peers need at least
-  // peer_tvl_floor_usd of TVL, and each ratio is winsorized to the
-  // [multiple_min, multiple_max] band.
+  // Peer multiple: median mcap/TVL of live-token peers, category first,
+  // then the category's economic family, then global. The peer sample is
+  // cleaned before any median: peers need at least peer_tvl_floor_usd of
+  // TVL, and each ratio is winsorized to the [multiple_min, multiple_max]
+  // band.
   peer_tvl_floor_usd: 10_000_000,
   peer_min_count: 3, // peers needed before a category median is trusted
+  peer_family_min_count: 5, // peers needed before a family median is trusted
   peer_shrink_weight: 3, // pseudo-observations pulling toward the global median
   multiple_min: 0.02,
   multiple_max: 2.5,
@@ -74,12 +86,17 @@ export const LIVE_ROWS = 24;
 // test follows the rule's reason, not just its shape: a versioned name is
 // excluded only when a live-token protocol in the snapshot shares its base
 // name. A "V2" whose base protocol records no token anywhere in the
-// snapshot is a genuine pre-token protocol, and the radar ranks it.
+// snapshot is a genuine pre-token protocol, and the radar ranks it. The
+// same reasoning ranks Liquid Restaking: those are restaking protocols in
+// their own right — the snapshot's Restaking category is already ranked —
+// not wrapped claims on a token that trades, which stay excluded as
+// Liquid Staking, Restaked BTC and by the wrapped/staked name test. A
+// watchlist slug is never excluded by these shape tests: the watchlist is
+// the floor the board must cover.
 const EXCLUDED_CATEGORIES = new Set([
   'Bridge',
   'Canonical Bridge',
   'Liquid Staking',
-  'Liquid Restaking',
   'Restaked BTC',
   'CEX',
 ]);
@@ -128,10 +145,71 @@ function median(sorted: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+function quantile(sorted: number[], q: number): number {
+  if (sorted.length === 1) return sorted[0];
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+// Economic families: categories whose live-token peers are priced by the
+// same economics, pooled when a category alone has too few liquid peers
+// to trust. Categories with no family (chains, payments, privacy, ...)
+// do not pool — their economics are their own — and price at the global
+// median when thin.
+export const CATEGORY_FAMILY: Record<string, string> = {
+  'Risk Curators': 'Vaults & curators',
+  'Onchain Capital Allocator': 'Vaults & curators',
+  'Yield Aggregator': 'Vaults & curators',
+  Yield: 'Vaults & curators',
+  'Liquidity Manager': 'Vaults & curators',
+  'Leveraged Farming': 'Vaults & curators',
+  Farm: 'Vaults & curators',
+  'Options Vault': 'Vaults & curators',
+  Lending: 'Credit',
+  CDP: 'Credit',
+  'CDP Manager': 'Credit',
+  'Collateral Markets': 'Credit',
+  'Collateral Management': 'Credit',
+  'Uncollateralized Lending': 'Credit',
+  RWA: 'Credit',
+  Dexs: 'Trading',
+  Derivatives: 'Trading',
+  Options: 'Trading',
+  'Basis Trading': 'Trading',
+  'Prediction Market': 'Trading',
+  'Interest Rate Derivatives': 'Trading',
+  Synthetics: 'Trading',
+  Restaking: 'Staking & restaking',
+  'Liquid Staking': 'Staking & restaking',
+  'Liquid Restaking': 'Staking & restaking',
+  'Staking Pool': 'Staking & restaking',
+  'Dual-Token Stablecoin': 'Stablecoin & BTC products',
+  'Stablecoin Wrapper': 'Stablecoin & BTC products',
+  'Anchor BTC': 'Stablecoin & BTC products',
+  'Decentralized BTC': 'Stablecoin & BTC products',
+  'Restaked BTC': 'Stablecoin & BTC products',
+  'Algo-Stables': 'Stablecoin & BTC products',
+  'Stablecoin Issuer': 'Stablecoin & BTC products',
+};
+
+export interface PeerEntry {
+  peers: number;
+  median_multiple: number;
+  applied_multiple: number;
+  p25_multiple: number; // shrunk like the median; the band's low end
+  p75_multiple: number; // shrunk like the median; the band's high end
+}
+
 export interface PeerTable {
   global_multiple: number;
   global_peers: number;
-  by_category: Record<string, { peers: number; median_multiple: number; applied_multiple: number }>;
+  global_p25_multiple: number;
+  global_p75_multiple: number;
+  by_category: Record<string, PeerEntry>;
+  by_family: Record<string, PeerEntry>;
+  category_family: Record<string, string>;
 }
 
 // One peer's mcap/TVL ratio, winsorized to the model's band. The raw
@@ -154,41 +232,99 @@ export function buildPeerTable(protocols: Protocol[]): PeerTable {
   );
   const all = peers.map(peerRatio).sort((a, b) => a - b);
   const globalMultiple = all.length ? median(all) : 0.25;
+  // One entry shape for category, family and global peer sets: the median
+  // and both quartiles are shrunk toward the global median with the same
+  // pseudo-observation weight, so a thin set's band stays honest too.
+  const entryOf = (ratios: number[]): PeerEntry => {
+    const sorted = [...ratios].sort((a, b) => a - b);
+    const shrink = (stat: number) =>
+      round4(
+        clamp(
+          (sorted.length * stat + MODEL.peer_shrink_weight * globalMultiple) /
+            (sorted.length + MODEL.peer_shrink_weight),
+          MODEL.multiple_min,
+          MODEL.multiple_max,
+        ),
+      );
+    return {
+      peers: sorted.length,
+      median_multiple: round4(median(sorted)),
+      applied_multiple: shrink(median(sorted)),
+      p25_multiple: shrink(quantile(sorted, 0.25)),
+      p75_multiple: shrink(quantile(sorted, 0.75)),
+    };
+  };
   const groups = new Map<string, number[]>();
+  const familyGroups = new Map<string, number[]>();
   for (const p of peers) {
     const key = p.category ?? '(uncategorised)';
     const list = groups.get(key) ?? [];
     list.push(peerRatio(p));
     groups.set(key, list);
+    const family = p.category !== null ? CATEGORY_FAMILY[p.category] : undefined;
+    if (family) {
+      const famList = familyGroups.get(family) ?? [];
+      famList.push(peerRatio(p));
+      familyGroups.set(family, famList);
+    }
   }
   const byCategory: PeerTable['by_category'] = {};
-  for (const key of [...groups.keys()].sort()) {
-    const ratios = groups.get(key)!.sort((a, b) => a - b);
-    const catMedian = median(ratios);
-    const applied =
-      ratios.length >= MODEL.peer_min_count
-        ? (ratios.length * catMedian + MODEL.peer_shrink_weight * globalMultiple) /
-          (ratios.length + MODEL.peer_shrink_weight)
-        : globalMultiple;
-    byCategory[key] = {
-      peers: ratios.length,
-      median_multiple: round4(catMedian),
-      applied_multiple: round4(clamp(applied, MODEL.multiple_min, MODEL.multiple_max)),
-    };
-  }
+  for (const key of [...groups.keys()].sort()) byCategory[key] = entryOf(groups.get(key)!);
+  const byFamily: PeerTable['by_family'] = {};
+  for (const key of [...familyGroups.keys()].sort()) byFamily[key] = entryOf(familyGroups.get(key)!);
+  const globalEntry = entryOf(all);
   return {
     global_multiple: round4(clamp(globalMultiple, MODEL.multiple_min, MODEL.multiple_max)),
     global_peers: peers.length,
+    global_p25_multiple: globalEntry.p25_multiple,
+    global_p75_multiple: globalEntry.p75_multiple,
     by_category: byCategory,
+    by_family: byFamily,
+    category_family: { ...CATEGORY_FAMILY },
   };
 }
 
-export function peerMultipleFor(p: Protocol, table: PeerTable): { multiple: number; peers: number; source: 'category' | 'global' } {
+export interface PeerPrice {
+  multiple: number;
+  peers: number;
+  source: 'category' | 'family' | 'global';
+  family: string | null;
+  low_multiple: number;
+  high_multiple: number;
+}
+
+export function peerMultipleFor(p: Protocol, table: PeerTable): PeerPrice {
   const entry = p.category !== null ? table.by_category[p.category] : undefined;
   if (entry && entry.peers >= MODEL.peer_min_count) {
-    return { multiple: entry.applied_multiple, peers: entry.peers, source: 'category' };
+    return {
+      multiple: entry.applied_multiple,
+      peers: entry.peers,
+      source: 'category',
+      family: null,
+      low_multiple: entry.p25_multiple,
+      high_multiple: entry.p75_multiple,
+    };
   }
-  return { multiple: table.global_multiple, peers: table.global_peers, source: 'global' };
+  const family = p.category !== null ? table.category_family[p.category] : undefined;
+  const famEntry = family ? table.by_family[family] : undefined;
+  if (family && famEntry && famEntry.peers >= MODEL.peer_family_min_count) {
+    return {
+      multiple: famEntry.applied_multiple,
+      peers: famEntry.peers,
+      source: 'family',
+      family,
+      low_multiple: famEntry.p25_multiple,
+      high_multiple: famEntry.p75_multiple,
+    };
+  }
+  return {
+    multiple: table.global_multiple,
+    peers: table.global_peers,
+    source: 'global',
+    family: null,
+    low_multiple: table.global_p25_multiple,
+    high_multiple: table.global_p75_multiple,
+  };
 }
 
 function clamp(n: number, lo: number, hi: number): number {
@@ -202,10 +338,15 @@ function round4(n: number): number {
 export interface ModelBreakdown {
   peer_multiple: number;
   peer_count: number;
-  peer_source: 'category' | 'global';
+  peer_source: 'category' | 'family' | 'global';
+  peer_family: string | null;
   growth_multiplier: number;
   maturity_multiplier: number;
   chain_multiplier: number;
+  // Implied value at the peer set's shrunk interquartile multiples: the
+  // model's own uncertainty band around implied_value_usd.
+  value_low_usd: number;
+  value_high_usd: number;
 }
 
 export function impliedValue(p: Protocol, asOf: string, table: PeerTable): { value: number; model: ModelBreakdown } {
@@ -217,16 +358,20 @@ export function impliedValue(p: Protocol, asOf: string, table: PeerTable): { val
   const age = ageDays(p, asOf);
   const maturity = MODEL.maturity_base + MODEL.maturity_span * (age / (age + MODEL.maturity_half_days));
   const chain = 1 + MODEL.chain_step * Math.min(Math.max(p.chains.length - 1, 0), MODEL.chain_cap);
-  const value = Math.max(1, Math.round(p.tvl_usd * peer.multiple * growth * maturity * chain));
+  const at = (multiple: number) => Math.max(1, Math.round(p.tvl_usd * multiple * growth * maturity * chain));
+  const value = at(peer.multiple);
   return {
     value,
     model: {
       peer_multiple: peer.multiple,
       peer_count: peer.peers,
       peer_source: peer.source,
+      peer_family: peer.family,
       growth_multiplier: round4(growth),
       maturity_multiplier: round4(maturity),
       chain_multiplier: round4(chain),
+      value_low_usd: Math.min(value, at(peer.low_multiple)),
+      value_high_usd: Math.max(value, at(peer.high_multiple)),
     },
   };
 }
@@ -315,6 +460,162 @@ const CATEGORY_ACTIONS: Record<string, { core: string; second: string; weekly: s
     weekly: 'Trade a little every week across different categories; consistency beats one big week',
     risk: 'Prediction positions can go to zero; cap each market at a small slice of the capital',
   },
+  'Basis Trading': {
+    core: 'Deposit into the basis vault and hold the delta-neutral position; the yield comes from funding, not direction',
+    second: 'Mint or hold a slice of the protocol stablecoin so both the vault and the coin record usage',
+    weekly: 'Check the funding rate weekly and add or trim a small amount instead of sitting idle',
+    risk: 'Basis trades bleed when funding flips negative for weeks; exit if the vault yield stays below T-bills',
+  },
+  'Yield Aggregator': {
+    core: 'Deposit into the main aggregator vault and keep the auto-compounding shares',
+    second: 'Use a second vault on a different underlying so the wallet shows range across strategies',
+    weekly: 'Harvest or re-deposit a small amount weekly; aggregators snapshot balances, not just deposits',
+    risk: 'Aggregators route into third-party strategies; check where the vault actually farms each month',
+  },
+  Chain: {
+    core: 'Bridge the capital onto the chain and make a few genuine transactions: a swap, a transfer, a contract call',
+    second: 'Use one native app on the chain (a DEX or lending market) so activity is more than bridging',
+    weekly: 'Transact a little every week on the chain; testnet-to-mainnet and early-user cohorts are usually weighted',
+    risk: 'New chains can halt or reorg; keep only farming capital on the chain, never savings',
+  },
+  Payments: {
+    core: 'Open a payment stream or make a real payment through the protocol with part of the capital',
+    second: 'Set up a second stream or recipient so usage is not a single one-off transfer',
+    weekly: 'Keep a stream running and top it up weekly so the wallet shows continuous payment activity',
+    risk: 'Streams lock funds until claimed or cancelled; know the cancel terms before funding a long stream',
+  },
+  Farm: {
+    core: 'Stake the capital in the main farm pool and leave the position staked',
+    second: 'Join a second pool with a different pair so the wallet is not a one-pool farmer',
+    weekly: 'Claim and re-stake rewards weekly, or add a small amount to the pool',
+    risk: 'Farm emissions can dilute fast; if rewards collapse or TVL halves in a week, unstake and review',
+  },
+  'Staking Pool': {
+    core: 'Stake through the pool and keep the staking position open in the same wallet',
+    second: 'Split a smaller amount into a second pool or validator set so breadth is on record',
+    weekly: 'Claim staking rewards and re-stake them weekly instead of withdrawing',
+    risk: 'Staking can carry unbonding periods and slashing; read both before staking money you may need',
+  },
+  'Liquidity Manager': {
+    core: 'Deposit into a managed liquidity vault and keep the position open',
+    second: 'Add a smaller position in a second range or pair the manager runs',
+    weekly: 'Check the range weekly and top up a small amount when the manager rebalances',
+    risk: 'Managed ranges still take impermanent loss; compare against holding the pair monthly',
+  },
+  Insurance: {
+    core: 'Buy a small cover policy with part of the capital and stake the rest in the underwriting pool',
+    second: 'Stake in a second risk pool so the wallet shows both sides: buyer and underwriter',
+    weekly: 'Check pool utilisation weekly and re-stake any premium rewards',
+    risk: 'Underwriting pools pay claims; a single large exploit can cut the stake, so size it as risk capital',
+  },
+  Privacy: {
+    core: 'Make a small deposit into the privacy pool and withdraw it later to a fresh address you control',
+    second: 'Repeat with a different denomination so usage is not a single deposit',
+    weekly: 'Use the pool a little every week; privacy sets reward consistent, ordinary-sized usage',
+    risk: 'Check the legal status of privacy tools where you live before using them, and keep records of your own funds',
+  },
+  Indexes: {
+    core: 'Buy the index token with the capital and hold it in the same wallet',
+    second: 'Provide liquidity for the index token or stake it where the protocol allows',
+    weekly: 'Add a small amount weekly instead of one lump sum, so the holding spans snapshots',
+    risk: 'Index tokens track their basket minus fees; check the composition before buying and monthly after',
+  },
+  'Leveraged Farming': {
+    core: 'Open a small leveraged farm position at the lowest leverage the protocol offers',
+    second: 'Open a second position in a different pool so the wallet is not one liquidation away from zero',
+    weekly: 'Check the health factor weekly and top up collateral before the market does it for you',
+    risk: 'Leveraged farming liquidates; keep leverage low and never farm with money you cannot lose',
+  },
+  'Anchor BTC': {
+    core: 'Mint or buy the anchored BTC asset with the capital and hold it in the same wallet',
+    second: 'Use the asset once where it is accepted (collateral or a pool) so usage is recorded',
+    weekly: 'Check the peg weekly and add a small amount only while it holds',
+    risk: 'Anchored BTC depends on its bridge and custodians; a depeg is an exit signal, not a buying opportunity',
+  },
+  'Decentralized BTC': {
+    core: 'Mint the decentralised BTC asset against collateral, or buy it and hold it in the same wallet',
+    second: 'Put part of it to work as collateral or in a pool so both holding and usage are on record',
+    weekly: 'Check the collateral ratio and peg weekly; top up before liquidation territory',
+    risk: 'Decentralised BTC can depeg under stress; keep the position small enough to exit in one trade',
+  },
+  'Dual-Token Stablecoin': {
+    core: 'Mint the stablecoin side with part of the capital and hold it; keep the volatile side small or none',
+    second: 'Stake or pool a slice of the stablecoin so usage beyond minting is on record',
+    weekly: 'Check the peg and the leverage token weekly; rebalance toward the stable side when volatility rises',
+    risk: 'The volatile tranche can go to near zero in a crash; treat it as an option, not a holding',
+  },
+  'Stablecoin Wrapper': {
+    core: 'Wrap part of the capital into the wrapped stablecoin and hold it in the same wallet',
+    second: 'Use the wrapped coin once where it is accepted (a pool or vault) so usage is recorded',
+    weekly: 'Check the wrapper reserves and peg weekly; add a small amount only while both hold',
+    risk: 'A wrapper is only as good as its reserves and redemption path; test a small redemption early',
+  },
+  CeDeFi: {
+    core: 'Deposit the capital into the CeDeFi product and keep the position open',
+    second: 'Use a second product surface (earn, trade or card) so the wallet shows range',
+    weekly: 'Check the yield statement weekly and re-invest distributions instead of withdrawing',
+    risk: 'CeDeFi adds counterparty risk on top of contract risk; keep the deposit at farming size only',
+  },
+  'OTC Marketplace': {
+    core: 'List or take a small OTC order so a completed trade is on record for the wallet',
+    second: 'Make a second trade in a different asset so activity is not a single fill',
+    weekly: 'Trade a little every week; marketplaces weight repeat, settled volume over one large order',
+    risk: 'OTC trades settle peer to peer; use the escrow path and never release funds before settlement confirms',
+  },
+  'Crypto Card Issuer': {
+    core: 'Fund the card account with part of the capital and make a few small real purchases',
+    second: 'Use the card for a recurring payment so usage repeats instead of stopping at activation',
+    weekly: 'Spend a little every week and keep the balance topped up above the minimum tier',
+    risk: 'Card programmes can freeze or change terms; never keep more than spending money in the account',
+  },
+  'Options Vault': {
+    core: 'Deposit into the options vault and keep the shares through at least one full epoch',
+    second: 'Split a smaller amount into a second vault with a different strike or expiry',
+    weekly: 'Roll or re-deposit at each epoch instead of withdrawing, so the position spans snapshots',
+    risk: 'Options vaults cap upside and can lose in a fast move; read the payoff profile before depositing',
+  },
+  'Governance Incentives': {
+    core: 'Lock or stake the capital in the incentive programme and vote once with the wallet',
+    second: 'Delegate or vote on a second proposal so governance activity repeats',
+    weekly: 'Vote or claim incentives weekly; governance programmes reward wallets that keep showing up',
+    risk: 'Lockups can be long and incentives can end; check the unlock schedule before committing',
+  },
+  'CDP Manager': {
+    core: 'Open a managed collateralised position and mint a modest amount of stablecoin against it',
+    second: 'Put part of the minted stablecoin into the savings module so both products record usage',
+    weekly: 'Check the manager automation weekly and adjust the target ratio with a small top-up',
+    risk: 'Automation can fail in a fast crash; keep the ratio well above the liquidation line anyway',
+  },
+  'Collateral Markets': {
+    core: 'Supply the capital as collateral and borrow back a small slice so both sides record activity',
+    second: 'Open a second position in a different collateral asset so the wallet shows range',
+    weekly: 'Repay and re-borrow a slice weekly, keeping utilisation on both sides',
+    risk: 'Collateral markets liquidate fast; watch the health factor weekly and top up early',
+  },
+  'Cross Chain Bridge': {
+    core: 'Bridge a small amount across and back so both directions are on record for the wallet',
+    second: 'Bridge on a second route or chain pair so usage is not a single transfer',
+    weekly: 'Make one small bridge transfer a week; bridges weight repeat volume over one large move',
+    risk: 'Bridges are prime exploit targets; move farming size only and never leave funds sitting in the bridge',
+  },
+  'Uncollateralized Lending': {
+    core: 'Supply the capital to a lending pool and keep the position open; check who the borrowers are first',
+    second: 'Split a smaller amount into a second pool with different borrowers so credit risk is spread',
+    weekly: 'Check pool utilisation and repayments weekly; withdraw if a borrower misses a payment',
+    risk: 'Uncollateralised means defaults are possible; only supply money you can afford to lose entirely',
+  },
+  'Interest Rate Derivatives': {
+    core: 'Deposit into a rate market and take a small fixed-rate position so both sides record activity',
+    second: 'Open a second position at a different maturity so the wallet shows range',
+    weekly: 'Roll or adjust the position weekly instead of letting it sit to expiry untouched',
+    risk: 'Rate positions lose when rates move against you; keep size small and know the exit liquidity',
+  },
+  'Liquid Restaking': {
+    core: 'Restake through the protocol and hold the liquid restaking token in the same wallet',
+    second: 'Opt into a second operator or AVS set so the same stake earns breadth, not just depth',
+    weekly: 'Check operator performance and the token peg weekly; re-delegate only on slashing or downtime',
+    risk: 'Liquid restaking stacks slashing, depeg and unbonding risk; never restake money needed within the unbonding window',
+  },
 };
 
 const DEFAULT_ACTIONS = {
@@ -398,6 +699,7 @@ export interface Radar {
     rankable: number;
     watchlist: number;
     board_rows: number;
+    peer_sources: Record<string, number>;
   };
   board: BoardRow[];
   live: LiveRow[];
@@ -417,7 +719,9 @@ export function buildRadar(snapshot: Snapshot): Radar {
       continue;
     }
     preToken += 1;
-    if (reason !== null) {
+    // The watchlist is the floor: a watchlist slug is ranked even if a
+    // shape test would set it aside.
+    if (reason !== null && !watchlist.has(p.slug)) {
       excluded[reason] = (excluded[reason] ?? 0) + 1;
       continue;
     }
@@ -434,6 +738,8 @@ export function buildRadar(snapshot: Snapshot): Radar {
   }
   scored.sort((a, b) => b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : 1));
   const board: BoardRow[] = scored.map((row, i) => ({ rank: i + 1, ...row }));
+  const peerSources: Record<string, number> = {};
+  for (const row of board) peerSources[row.model.peer_source] = (peerSources[row.model.peer_source] ?? 0) + 1;
   const live: LiveRow[] = snapshot.protocols
     .filter((p) => hasTokenOnRecord(p) && p.mcap_usd !== null && p.category !== 'CEX')
     .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || (a.slug < b.slug ? -1 : 1))
@@ -453,6 +759,7 @@ export function buildRadar(snapshot: Snapshot): Radar {
       rankable: scored.length,
       watchlist: snapshot.watchlist.length,
       board_rows: board.length,
+      peer_sources: peerSources,
     },
     board,
     live,

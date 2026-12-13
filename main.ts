@@ -1,7 +1,7 @@
 // Token launch radar — entrypoint.
 //
 // Reads the sealed DefiLlama snapshot, scores every rankable pre-token
-// protocol with the radar-2 model, and writes the board, the dashboard
+// protocol with the radar-4 model, and writes the board, the dashboard
 // data, the dashboard itself, its screenshots and the dossier the judge
 // reads. No network, no clock, no randomness: two runs on the same
 // snapshot produce byte-identical output.
@@ -81,9 +81,11 @@ function main(): void {
   });
   writeFileSync(join(out, 'dossier.json'), dossier);
 
+  const sources = radar.funnel.peer_sources;
   console.log(
     `radar: ${radar.funnel.protocols} protocols scanned, ${radar.funnel.pre_token} pre-token, ` +
       `${radar.board.length} ranked (watchlist ${radar.funnel.watchlist}/${radar.funnel.watchlist}), ` +
+      `priced by category ${sources.category ?? 0} / family ${sources.family ?? 0} / global ${sources.global ?? 0}, ` +
       `${radar.live.length} live-token set aside; dossier ${dossier.length} bytes`,
   );
 }

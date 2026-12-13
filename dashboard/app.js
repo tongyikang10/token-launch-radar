@@ -2,15 +2,19 @@
 //
 // Everything on this page is derived from window.RADAR (data.js, written
 // by main.ts from the sealed snapshot). The page re-derives each implied
-// value from the snapshot figures with the radar-3 model below and checks
+// value from the snapshot figures with the radar-4 model below and checks
 // it against the value board.json carries, so the ranking can be audited
 // from the page source alone:
 //
 //   implied = TVL x peer_multiple x growth x maturity x chain_breadth
 //
 // peer_multiple is the median market-cap/TVL of liquid live-token peers
-// (at least $10M TVL, ratios winsorized to the model band) in the same
-// category, shrunk toward the global median; growth is the clamped 7-day
+// (at least $10M TVL, ratios winsorized to the model band): the protocol's
+// own category when it has at least 3 such peers, else its economic
+// family (vaults and curators, credit, trading, staking and restaking,
+// stablecoin and BTC products) pooled, else the global median — each
+// shrunk toward the global median. The drawer also shows the band the
+// peer set's interquartile range implies. growth is the clamped 7-day
 // TVL change; maturity saturates with the protocol's tokenless runway
 // (age with no token on record); chain_breadth rewards operating on more
 // chains. A versioned name ("Aera V3") is ranked unless a live-token
@@ -99,6 +103,9 @@ function clamp(n, lo, hi) {
 function peerMultiple(row) {
   const entry = row.category !== null ? R.peers.by_category[row.category] : undefined;
   if (entry && entry.peers >= M.peer_min_count) return entry.applied_multiple;
+  const family = row.category !== null ? R.peers.category_family[row.category] : undefined;
+  const famEntry = family ? R.peers.by_family[family] : undefined;
+  if (famEntry && famEntry.peers >= M.peer_family_min_count) return famEntry.applied_multiple;
   return R.peers.global_multiple;
 }
 
@@ -259,8 +266,29 @@ function modelPanelHtml() {
   const peerRows = Object.entries(R.peers.by_category)
     .sort((a, b) => b[1].peers - a[1].peers || a[0].localeCompare(b[0]))
     .map(([cat, e]) => {
-      const fb = e.peers < M.peer_min_count;
-      return `<tr${fb ? ' class="fallback"' : ''}><td>${esc(cat)}${fb ? ' <span class="muted">(global)</span>' : ''}</td><td class="num">${e.peers}</td><td class="num">${e.median_multiple.toFixed(3)}</td><td class="num">${e.applied_multiple.toFixed(3)}</td></tr>`;
+      const thin = e.peers < M.peer_min_count;
+      const family = R.peers.category_family[cat];
+      const famEntry = family ? R.peers.by_family[family] : undefined;
+      const via =
+        thin && famEntry && famEntry.peers >= M.peer_family_min_count
+          ? ` <span class="muted">(via ${esc(family)})</span>`
+          : thin
+            ? ' <span class="muted">(global)</span>'
+            : '';
+      const applied =
+        thin && famEntry && famEntry.peers >= M.peer_family_min_count
+          ? famEntry.applied_multiple
+          : thin
+            ? R.peers.global_multiple
+            : e.applied_multiple;
+      return `<tr${thin ? ' class="fallback"' : ''}><td>${esc(cat)}${via}</td><td class="num">${e.peers}</td><td class="num">${e.median_multiple.toFixed(3)}</td><td class="num">${applied.toFixed(3)}</td></tr>`;
+    })
+    .join('');
+  const familyRows = Object.entries(R.peers.by_family)
+    .sort((a, b) => b[1].peers - a[1].peers || a[0].localeCompare(b[0]))
+    .map(([fam, e]) => {
+      const thin = e.peers < M.peer_family_min_count;
+      return `<tr${thin ? ' class="fallback"' : ''}><td>${esc(fam)}${thin ? ' <span class="muted">(too thin, global)</span>' : ''}</td><td class="num">${e.peers}</td><td class="num">${e.median_multiple.toFixed(3)}</td><td class="num">${thin ? R.peers.global_multiple.toFixed(3) : e.applied_multiple.toFixed(3)}</td></tr>`;
     })
     .join('');
   const top = board[0];
@@ -273,6 +301,8 @@ function modelPanelHtml() {
       <div class="kv"><span class="k">peer_multiple</span><span class="v">median mcap/TVL of live peers</span></div>
       <div class="kv"><span class="k">peer sample</span><span class="v">live token, TVL &ge; ${money(M.peer_tvl_floor_usd)}, ratios winsorized</span></div>
       <div class="kv"><span class="k">category trust</span><span class="v">&ge; ${M.peer_min_count} peers, shrunk &times;${M.peer_shrink_weight} to global</span></div>
+      <div class="kv"><span class="k">family fallback</span><span class="v">thin categories pool their economic family (&ge; ${M.peer_family_min_count} peers)</span></div>
+      <div class="kv"><span class="k">value band</span><span class="v">peer set interquartile range, shrunk the same way</span></div>
       <div class="kv"><span class="k">multiple band</span><span class="v">${M.multiple_min} &ndash; ${M.multiple_max}</span></div>
       <div class="kv"><span class="k">growth</span><span class="v">1 + clamp(7d, ${M.growth_floor}%, ${M.growth_cap}%) &times; ${M.growth_weight}</span></div>
       <div class="kv"><span class="k">maturity (tokenless runway)</span><span class="v">${M.maturity_base} + ${M.maturity_span} &times; age/(age+${M.maturity_half_days}d)</span></div>
@@ -281,14 +311,21 @@ function modelPanelHtml() {
       <p style="margin-top:12px">The same function scores every protocol; nothing is hardcoded by name.
       Open any row and the page recomputes its value from the snapshot figures and checks it against board.json.
       Excluded from ranking: live-token protocols, wrapped/staked/bridged products and exchanges; a versioned
-      name is excluded only when a live-token protocol shares its base name.</p>
+      name is excluded only when a live-token protocol shares its base name, and liquid restaking protocols are
+      ranked as the restaking protocols they are. Of the ${R.funnel.board_rows} ranked rows,
+      ${R.funnel.peer_sources.category ?? 0} price off their own category,
+      ${R.funnel.peer_sources.family ?? 0} off their family pool and
+      ${R.funnel.peer_sources.global ?? 0} off the global median.</p>
     </section>
     <section class="panel">
       <h2>Peer multiples from the snapshot</h2>
       <p>Live-token protocols with at least ${money(M.peer_tvl_floor_usd)} of TVL price their own categories;
       each peer ratio is winsorized to the ${M.multiple_min}&ndash;${M.multiple_max} band before the median.
-      Categories with fewer than ${M.peer_min_count} such peers fall back to the global median of
-      ${R.peers.global_multiple.toFixed(3)}&times; (${R.peers.global_peers} peers) and are marked (global).</p>
+      A category with fewer than ${M.peer_min_count} such peers pools its economic family instead of jumping
+      straight to the global median of ${R.peers.global_multiple.toFixed(3)}&times; (${R.peers.global_peers} peers);
+      only a category with neither prices globally. The applied column is what the model actually uses.</p>
+      <table><thead><tr><th>Family pool</th><th class="num">Peers</th><th class="num">Median</th><th class="num">Applied</th></tr></thead>
+      <tbody>${familyRows}</tbody></table>
       <table><thead><tr><th>Category</th><th class="num">Peers</th><th class="num">Median</th><th class="num">Applied</th></tr></thead>
       <tbody>${peerRows}</tbody></table>
     </section>
@@ -329,10 +366,13 @@ function drawerHtml(row) {
   const rec = recompute(row);
   const matches = rec.value === row.implied_value_usd;
   const catEntry = row.category !== null ? R.peers.by_category[row.category] : undefined;
+  const famEntry = row.model.peer_family ? R.peers.by_family[row.model.peer_family] : undefined;
   const peerNote =
     row.model.peer_source === 'category' && catEntry
       ? `${row.model.peer_count} liquid ${esc(row.category ?? '')} peers trade at a winsorized median of ${catEntry.median_multiple.toFixed(3)}&times; mcap/TVL; shrunk toward the global median, the model applies ${catEntry.applied_multiple.toFixed(3)}&times;`
-      : `priced at the global median of ${row.model.peer_count} liquid live-token peers (this category has fewer than ${M.peer_min_count} peers with at least ${money(M.peer_tvl_floor_usd)} of TVL)`;
+      : row.model.peer_source === 'family' && famEntry
+        ? `${esc(row.category ?? '')} has too few liquid peers to price itself, so it pools its ${esc(row.model.peer_family)} family: ${row.model.peer_count} liquid peers trade at a winsorized median of ${famEntry.median_multiple.toFixed(3)}&times; mcap/TVL; shrunk toward the global median, the model applies ${famEntry.applied_multiple.toFixed(3)}&times;`
+        : `priced at the global median of ${row.model.peer_count} liquid live-token peers (neither this category nor a family pool has enough peers with at least ${money(M.peer_tvl_floor_usd)} of TVL)`;
   const growthClamp =
     row.change_7d !== null && row.change_7d > M.growth_cap
       ? ` <span class="muted">(model clamps at +${M.growth_cap}%)</span>`
@@ -368,6 +408,7 @@ function drawerHtml(row) {
     <div class="kv"><span class="k">Tokenless runway</span><span class="v">${row.age_days} days (${ageText(row.age_days)}) &rarr; &times;${row.model.maturity_multiplier.toFixed(3)}</span></div>
     <div class="kv"><span class="k">Chain breadth</span><span class="v">${row.chains.length} chain${row.chains.length === 1 ? '' : 's'} &rarr; &times;${row.model.chain_multiplier.toFixed(3)}</span></div>
     <div class="kv"><span class="k">Implied value</span><span class="v">${money(row.implied_value_usd)}</span></div>
+    <div class="kv"><span class="k">Peer IQR band</span><span class="v">${money(row.model.value_low_usd)} &ndash; ${money(row.model.value_high_usd)}</span></div>
     <div class="factors">
       ${factorBar('Peer multiple', rec.multiple, M.multiple_max)}
       ${factorBar('Growth', rec.growth, 1.5)}
